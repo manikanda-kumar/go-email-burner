@@ -1,25 +1,41 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"net/mail"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/lindell/go-burner-email-providers/burner"
 )
 
+var (
+	maxEmailLen  = 320                     // RFC-ish upper bound
+	maxDomainLen = 253                     // DNS max
+	domainRegex  = regexp.MustCompile(`^[a-zA-Z0-9.-]+$`) // simple, avoids weird chars
+)
+
 // DNSResolver interface allows mocking net.LookupTXT
 type DNSResolver interface {
-	LookupTXT(name string) ([]string, error)
+	LookupTXT(ctx context.Context, name string) ([]string, error)
 }
 
 // RealDNSResolver uses the standard net package
-type RealDNSResolver struct{}
+type RealDNSResolver struct {
+	Resolver *net.Resolver
+}
 
-func (r *RealDNSResolver) LookupTXT(name string) ([]string, error) {
-	return net.LookupTXT(name)
+func (r *RealDNSResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	if r.Resolver == nil {
+		return net.DefaultResolver.LookupTXT(ctx, name)
+	}
+	return r.Resolver.LookupTXT(ctx, name)
 }
 
 type Server struct {
@@ -82,10 +98,48 @@ func analyzeDMARC(record string) (policy string, vulnerable bool, reason string)
 	return policy, false, ""
 }
 
+// validateEmail parses and validates the email and domain.
+func validateEmail(raw string) (email, domain string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", fmt.Errorf("email is required")
+	}
+	if len(raw) > maxEmailLen {
+		return "", "", fmt.Errorf("email too long")
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", "", fmt.Errorf("invalid characters in email")
+	}
+
+	addr, err := mail.ParseAddress(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid email format")
+	}
+	email = addr.Address
+
+	parts := strings.Split(email, "@")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("invalid email format")
+	}
+
+	domain = strings.ToLower(parts[1])
+	if len(domain) > maxDomainLen {
+		return "", "", fmt.Errorf("domain too long")
+	}
+	if !domainRegex.MatchString(domain) {
+		return "", "", fmt.Errorf("invalid domain")
+	}
+	if !strings.Contains(domain, ".") {
+		return "", "", fmt.Errorf("invalid domain")
+	}
+
+	return email, domain, nil
+}
+
 // checkDMARC looks up the _dmarc TXT record using the provided resolver
-func (s *Server) checkDMARC(domain string) (bool, string, error) {
+func (s *Server) checkDMARC(ctx context.Context, domain string) (bool, string, error) {
 	// DMARC records are published at _dmarc.<domain>
-	txtRecords, err := s.Resolver.LookupTXT("_dmarc." + domain)
+	txtRecords, err := s.Resolver.LookupTXT(ctx, "_dmarc."+domain)
 	if err != nil {
 		if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.IsNotFound {
 			return false, "", nil
@@ -104,25 +158,20 @@ func (s *Server) checkDMARC(domain string) (bool, string, error) {
 }
 
 func (s *Server) verifyHandler(w http.ResponseWriter, r *http.Request) {
-	email := r.URL.Query().Get("email")
-	if email == "" {
-		http.Error(w, "email parameter is required", http.StatusBadRequest)
+	emailParam := r.URL.Query().Get("email")
+	email, domain, err := validateEmail(emailParam)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	parts := strings.Split(email, "@")
-	if len(parts) != 2 {
-		http.Error(w, "invalid email format", http.StatusBadRequest)
-		return
-	}
-	// Normalize domain to lower case
-	domain := strings.ToLower(parts[1])
 
 	// 1. Check if domain is a burner provider
 	isBurner := burner.IsBurnerDomain(domain)
 
 	// 2. Check for DMARC record
-	hasDMARC, dmarcRecord, err := s.checkDMARC(domain)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	hasDMARC, dmarcRecord, dmarcErr := s.checkDMARC(ctx, domain)
 
 	result := VerificationResult{
 		Email:       email,
@@ -141,12 +190,14 @@ func (s *Server) verifyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err != nil {
-		result.Error = err.Error()
+	if dmarcErr != nil {
+		log.Printf("DMARC lookup failed for %s: %v", domain, dmarcErr)
+		result.Error = "temporary error while checking DMARC"
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(result); err != nil {
+		log.Printf("failed to encode response: %v", err)
 		http.Error(w, "failed to encode response", http.StatusInternalServerError)
 	}
 }
@@ -156,10 +207,21 @@ func main() {
 		Resolver: &RealDNSResolver{},
 	}
 
-	http.HandleFunc("/verify", server.verifyHandler)
-	fmt.Println("Starting email verification service on :8080...")
-	fmt.Println("Usage: GET /verify?email=example@domain.com")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
-		fmt.Printf("Server failed: %v\n", err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/verify", server.verifyHandler)
+
+	srv := &http.Server{
+		Addr:              ":8080",
+		Handler:           mux,
+		ReadTimeout:       5 * time.Second,
+		ReadHeaderTimeout: 2 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	log.Println("Starting email verification service on :8080...")
+	log.Println("Usage: GET /verify?email=example@domain.com")
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("Server failed: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,7 +16,7 @@ type MockDNSResolver struct {
 	err     error
 }
 
-func (m *MockDNSResolver) LookupTXT(name string) ([]string, error) {
+func (m *MockDNSResolver) LookupTXT(ctx context.Context, name string) ([]string, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -156,13 +157,13 @@ func TestVerifyHandler(t *testing.T) {
 			setupMock: func(m *MockDNSResolver) {
 				m.err = errors.New("lookup failed: i/o timeout")
 			},
-			expectedStatus: http.StatusOK, // Still returns 200 but with error in JSON? Or check requirements. Implementation returns result with Error field.
+			expectedStatus: http.StatusOK,
 			expectBody: func(t *testing.T, res VerificationResult) {
 				if res.HasDMARC {
 					t.Errorf("Expected HasDMARC to be false on error")
 				}
-				if res.Error != "lookup failed: i/o timeout" {
-					t.Errorf("Expected specific error message, got %s", res.Error)
+				if res.Error != "temporary error while checking DMARC" {
+					t.Errorf("Expected generic error message, got %s", res.Error)
 				}
 			},
 		},
@@ -173,8 +174,20 @@ func TestVerifyHandler(t *testing.T) {
 			expectBody:     nil,
 		},
 		{
-			name:           "Invalid Email Format",
+			name:           "Invalid Email Format (No @)",
 			queryEmail:     "not-an-email",
+			expectedStatus: http.StatusBadRequest,
+			expectBody:     nil,
+		},
+		{
+			name:           "Invalid Email Format (No Domain)",
+			queryEmail:     "user@",
+			expectedStatus: http.StatusBadRequest,
+			expectBody:     nil,
+		},
+		{
+			name:           "Invalid Email Format (No TLD)",
+			queryEmail:     "user@localhost", // Missing dot in domain
 			expectedStatus: http.StatusBadRequest,
 			expectBody:     nil,
 		},
